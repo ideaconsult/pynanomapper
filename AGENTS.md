@@ -103,6 +103,25 @@ poetry run pytest tests/test_blueprint.py
 - `TemplateDesignerParser` reads that column, or `value ± SD` (also `+/-`) written in the value cell, into
   `errorValue` with `errQualifier="SD"`. The SD column wins if the two differ. Calibration tables are not parsed.
 
+## Rows And Materials
+
+- Every data row needs a Material ID; the parser warns with the number of rows that have none. Dose 0 on a material's
+  row is that material's negative control; other controls use the control name as the Material ID.
+- Material identifiers are read literally (`_read_excel_literal`): `NA`, `N/A`, `None`, `nan` are IDs, only an empty
+  cell is missing. Other columns keep the pandas defaults. In the Materials sheet such a text counts only if the data or
+  the selector names it, so a "not available" note does not merge materials.
+- `i5uuid` is `<uuid_prefix>-<name uuid of the Material ID>`: unique per project only if each project passes its own
+  `uuid_prefix` to `to_substances()` (default `XLSX`, which `excel_to_nexus` uses).
+- `to_substances()` gives each substance only the rows whose Material is its Materials-sheet `ERM identifier` or `ID`.
+  It routes flat records by `sampleID`, so build the arrays after routing, never before.
+- A Material value with no Materials-sheet row becomes a substance of its own, with a warning.
+- If no row names a Material (column empty or absent, e.g. Py-GC-MS), every row is shared by every substance. Decide
+  this from the cells, not from the column header: generated templates always have the column.
+- If only some rows are blank, they go to the only substance if there is just one, otherwise to an `unassigned`
+  substance, with a warning either way.
+- To check the shared rule against real workbooks, set `TD_WORKBOOKS` to their folder and run
+  `tests/test_material_routing.py`.
+
 ## Development Guidance
 
 - Make the smallest correct change. Avoid broad cleanup or formatting churn unless requested.

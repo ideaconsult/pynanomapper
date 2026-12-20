@@ -17,6 +17,11 @@ from pynanomapper.datamodel.templates.template_config import (
 )
 
 
+# The substance that holds rows with a blank Material, when there are several
+# substances they could belong to.
+UNASSIGNED_MATERIAL = "unassigned"
+
+
 def generate_uuid(prefix: str, s: str) -> str:
     """"{prefix}-{name-uuid}", matching
     net.enanomapper.parser.ExcelParserConfigurator.generateUUID(prefix, s) in
@@ -37,6 +42,26 @@ def generate_uuid(prefix: str, s: str) -> str:
     digest[6] = (digest[6] & 0x0F) | 0x30  # version 3
     digest[8] = (digest[8] & 0x3F) | 0x80  # variant
     return "{}-{}".format(prefix, str(uuid.UUID(bytes=bytes(digest))))
+
+def _read_excel_literal(xlsx_file, columns, **read_args) -> pd.DataFrame:
+    """pd.read_excel, except that in `columns` (first header level) only an
+    empty cell is missing: there "NA", "None", "nan" ... are identifiers.
+    Every other column is read as usual.
+    """
+    df = pd.read_excel(xlsx_file, **read_args)
+    positions = [
+        i
+        for i, column in enumerate(df.columns)
+        if (column[0] if isinstance(column, tuple) else column) in columns
+    ]
+    if positions:
+        literal = pd.read_excel(
+            xlsx_file, keep_default_na=False, na_values=[""], **read_args
+        )
+        for i in positions:
+            df.isetitem(i, literal.iloc[:, i])
+    return df
+
 
 # Template Designer blueprints declare a fixed, predefined set of
 # METADATA_PARAMETERS/METADATA_SAMPLE_PREP `param_group` values -- not free
@@ -78,13 +103,34 @@ def _map_param_group(group) -> str:
 class TemplateDesignerParser(TemplateDesignerConfig):
     """Parser to convert TemplateDesigner Excel files into AMBIT data model objects."""
 
+    # The Materials sheet with its identifiers read literally; see
+    # _identified_materials.
+    literal_materials = None
+
     def __init__(self, xlsx_file: IO):
         self.template_json = self.parse_hidden(xlsx_file)
         self.materials = pd.read_excel(xlsx_file, sheet_name="Materials")
+        self.literal_materials = _read_excel_literal(
+            xlsx_file, ("ERM identifier", "ID"), sheet_name="Materials"
+        )
         if self.template_json.get("template_layout") == "pchem":
             self._init_pchem(xlsx_file)
             return
         tc = pd.read_excel(xlsx_file, sheet_name="Test_conditions", header=None)
+        literal = pd.read_excel(
+            xlsx_file,
+            sheet_name="Test_conditions",
+            header=None,
+            keep_default_na=False,
+            na_values=[""],
+        )
+        # the selected materials are identifiers too: "NA" is one of them
+        selector = tc.iloc[:, :1] == "Select item from Project Materials list"
+        for row in np.flatnonzero(selector):
+            for col in range(1, tc.shape[1]):
+                if pd.isna(tc.iat[row, col]) and not pd.isna(literal.iat[row, col]):
+                    tc.isetitem(col, tc.iloc[:, col].astype(object))
+                    tc.iat[row, col] = literal.iat[row, col]
         tc.columns = [get_column_letter(i+1) for i in range(tc.shape[1])]
         self.test_conditions = tc
         _data_sheets = self.template_json["data_sheets"]
@@ -116,7 +162,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         if not declared:
             return None
         try:
-            return pd.read_excel(xlsx_file, sheet_name=sheet_name, header=header)
+            return _read_excel_literal(
+                xlsx_file, ("Material",), sheet_name=sheet_name, header=header
+            )
         except ValueError as err:
             # openpyxl/pandas raise ValueError("Worksheet named '...' not
             # found") for a missing sheet -- distinguish it from a real
@@ -148,8 +196,11 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         self.provider_info = pd.read_excel(
             xlsx_file, sheet_name="Provider_informations", header=None
         )
-        self.results = pd.read_excel(
-            xlsx_file, sheet_name="Results_TABLE", header=[0, 1, 2, 3]
+        self.results = _read_excel_literal(
+            xlsx_file,
+            ("Material ID",),
+            sheet_name="Results_TABLE",
+            header=[0, 1, 2, 3],
         )
         # Older templates call this sheet Measuring_conditions (3 header rows);
         # blueprint.pchem_format_2excel now writes Experimental_setup, with a
@@ -167,7 +218,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             if position_col is not None
             else measuring_conditions
         )
-        samples = pd.read_excel(xlsx_file, sheet_name="SAMPLES", header=[0, 1])
+        samples = _read_excel_literal(
+            xlsx_file, ("Material ID",), sheet_name="SAMPLES", header=[0, 1]
+        )
         material_col = self.pick_column(samples, "Material ID")
         self.samples = (
             samples[samples[material_col].notna()]
@@ -971,9 +1024,24 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         # Grid-build/split the flat records into EffectArrays, in the one
         # shared place that knows how (see comment above).
         if convert_to_arrays:
-            pa.effects, _ = pa.convert_effectrecords2array()
+            self._to_arrays(pa)
 
         return pa
+
+    @staticmethod
+    def _to_arrays(pa: mx.ProtocolApplication) -> None:
+        """Assemble `pa`'s flat records into EffectArrays, in place."""
+        pa.effects, _ = pa.convert_effectrecords2array()
+        # pyambit takes an array's error qualifier from its first record, which
+        # may be one without an SD: go by the errors the array actually holds.
+        for effect in pa.effects:
+            signal = getattr(effect, "signal", None)
+            if signal is None or signal.errQualifier not in (None, SD_QUALIFIER):
+                continue
+            has_sd = signal.errorValue is not None and bool(
+                np.isfinite(np.asarray(signal.errorValue, dtype=float)).any()
+            )
+            signal.errQualifier = SD_QUALIFIER if has_sd else None
 
     def _get_pchem_parameters(self) -> dict:
         """File-level parameters for the pchem layout, from the first
@@ -1156,7 +1224,6 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                 sd_declared.add(meta["name"])
 
         cells = {}
-        with_sd = set()
         for name, col in endpoint_cols:
             sd_col = None
             if name in sd_declared:
@@ -1175,9 +1242,8 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                 df, col, sd_col, name, name in text_endpoints
             ):
                 cells[idx, col] = value, sd
-                if sd is not None:
-                    with_sd.add(name)
 
+        data_rows = set()
         for idx in df.index:
             material = (
                 None
@@ -1230,9 +1296,10 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                         loValue=float(numeric_value),
                         unit=unit,
                         errorValue=sd,
-                        errQualifier=SD_QUALIFIER if name in with_sd else None,
+                        errQualifier=None if sd is None else SD_QUALIFIER,
                     )
 
+                data_rows.add(idx)
                 effects.append(
                     mx.EffectRecord(
                         endpoint=name,
@@ -1243,6 +1310,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     )
                 )
 
+        self._warn_rows_without_material("Results_TABLE", df, material_col, data_rows)
         return effects
 
     @staticmethod
@@ -1356,6 +1424,21 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         Creates SubstanceRecord objects from the Materials sheet and attaches
         the protocol application as study data.
 
+        Each substance gets the records whose Material is its Materials-sheet
+        "ERM identifier" or "ID". A Material value with no Materials-sheet row
+        becomes a minimal substance of its own. Material is read as text: "NA"
+        is an identifier, only an empty cell is missing.
+
+        Every data row needs a Material ID; to_protocol_application() warns
+        with the number of rows that have none. If no record names a Material
+        (the column is empty or absent), every record is shared by all
+        substances, with a further warning when there are several. If only
+        some are blank, those go to the only substance if there is just one,
+        otherwise to a separate "unassigned" substance; both cases warn.
+
+        i5uuid is "<uuid_prefix>-<name uuid of the material id>", so it is
+        unique per project only if each project passes its own uuid_prefix.
+
         Args:
             pa: Use this ProtocolApplication instead of building a fresh one
                 via `to_protocol_application()`. Lets a caller merge several
@@ -1366,7 +1449,8 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                 form -- pass it as built by
                 to_protocol_application(convert_to_arrays=False), not
                 pre-converted, or every substance gets the whole file's data
-                again (an EffectArray carries no sampleID to route by).
+                again (an EffectArray carries no sampleID to route by; a
+                warning says so).
             aux_signals: {primary_endpoint: [aux_endpoint, ...]} -- fold each
                 aux endpoint's array into the primary's as an auxiliary
                 signal (one NXdata instead of two) when both share the same
@@ -1398,7 +1482,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
 
         # Get protocol application (shared across all materials)
         if pa is None:
-            pa = self.to_protocol_application()
+            # Flat records: routing below needs each record's sampleID, which
+            # an assembled EffectArray no longer has.
+            pa = self.to_protocol_application(convert_to_arrays=False)
 
         # Parse materials from Materials sheet. Stripped on both sides before
         # matching -- the selector cell (Test_conditions) and the Materials
@@ -1415,23 +1501,49 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         # cytokine-stimulant positive control, calibration standards, ...),
         # yet those routinely appear as real Material values in the row
         # data. Restricting to the selector alone silently dropped every
-        # one of their EffectRecords (has_material_column routing below
-        # keeps a record only for a material that got a SubstanceRecord)
+        # one of their EffectRecords (the routing below keeps a record
+        # only for a material that got a SubstanceRecord)
         # -- real, correctly-recorded measurements, not noise. Every
         # distinct sampleID actually present in the data gets its own
         # substance, whether or not the selector or even the Materials
         # sheet itself mentions it -- the sheet is a hand-maintained master
         # list and can legitimately be missing an entry the data table
         # still names correctly.
-        _materials_in_data = {
-            str(getattr(effect, "sampleID", None)).strip()
-            for effect in pa.effects
-            if getattr(effect, "sampleID", None) is not None
+        materials = self._identified_materials(
+            set(_materials_used)
+            | {
+                str(effect.sampleID).strip()
+                for effect in pa.effects
+                if getattr(effect, "sampleID", None) is not None
+            }
+        )
+        catalogued = {
+            str(value).strip()
+            for column in ("ERM identifier", "ID")
+            if column in materials
+            for value in materials[column].dropna()
         }
-        _materials_used = list(dict.fromkeys(_materials_used).keys() | _materials_in_data)
-        filtered_materials = self.materials[
-            self.materials["ERM identifier"].astype(str).str.strip().isin(_materials_used)
+        record_materials = [
+            self._record_material(effect, catalogued) for effect in pa.effects
         ]
+        _materials_in_data = {m for m in record_materials if m is not None}
+        _materials_used = list(dict.fromkeys(_materials_used).keys() | _materials_in_data)
+        # blank cells must not turn into the identifier "nan"
+        erm_ids = (
+            materials["ERM identifier"]
+            .astype(str)
+            .str.strip()
+            .where(materials["ERM identifier"].notna())
+        )
+        used = erm_ids.isin(_materials_used)
+        if "ID" in materials:
+            # A row the data names by its "ID" only -- unless that value is
+            # some row's "ERM identifier", which wins.
+            by_id = _materials_in_data - set(erm_ids)
+            used |= materials["ID"].notna() & (
+                materials["ID"].astype(str).str.strip().isin(by_id)
+            )
+        filtered_materials = materials[used]
         # sampleIDs with real data but no Materials-sheet row at all --
         # give each a minimal synthetic row (same "ERM identifier" shape
         # the loop below already reads) instead of dropping their records.
@@ -1446,9 +1558,12 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         # the unmatched id and 378 perfectly good ones alongside. Import
         # everything, and warn so the defect still gets reported and fixed
         # upstream.
-        _known_ids = set(
-            filtered_materials["ERM identifier"].astype(str).str.strip()
-        )
+        _known_ids = {
+            str(value).strip()
+            for column in ("ERM identifier", "ID")
+            if column in filtered_materials
+            for value in filtered_materials[column].dropna()
+        }
         _unmatched_ids = sorted(m for m in _materials_in_data if m not in _known_ids)
         if _unmatched_ids:
             warnings.warn(
@@ -1480,35 +1595,38 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         )
         provider_name = self.get_partner() or owner_name
 
-        # True if ANY record carries a sampleID -- i.e. the source table had
-        # a "Material" column at all. See the per-substance filtering below:
-        # when it's False (e.g. Py-GC-MS, whose "materials" are reference
-        # standards quantified in every run, not one per row), every record
-        # stays available to every substance, since there is nothing to
-        # route by.
-        has_material_column = any(
-            getattr(effect, "sampleID", None) is not None for effect in pa.effects
-        )
+        # One substance per material identity: two Materials rows with the
+        # same ID are the same substance.
+        materials_by_id = {}
+        # as objects: otherwise a row holding only numbers and blanks turns
+        # the material number 1 into "1.0"
+        for idx, material_row in filtered_materials.astype(object).iterrows():
+            # Extract material ID - try different column names
+            material_id = None
+            for id_col in ['ID', 'ERM identifier' ]:
+                if id_col in material_row and pd.notna(material_row[id_col]):
+                    # Stripped to match the row-level Material value in
+                    # _parse_effects_from_dataframe's sampleID (also
+                    # stripped) -- the Materials sheet and the raw/
+                    # results table are two separately hand-filled
+                    # areas of the same workbook, and incidental
+                    # leading/trailing whitespace on one side ("CuO "
+                    # vs "CuO") must not break routing a substance's
+                    # own data to it.
+                    material_id = str(material_row[id_col]).strip()
+                    break
 
-        if filtered_materials is not None and not filtered_materials.empty:
-            for idx, material_row in filtered_materials.iterrows():
-                # Extract material ID - try different column names
-                material_id = None
-                for id_col in ['ID', 'ERM identifier' ]:
-                    if id_col in material_row and pd.notna(material_row[id_col]):
-                        # Stripped to match the row-level Material value in
-                        # _parse_effects_from_dataframe's sampleID (also
-                        # stripped) -- the Materials sheet and the raw/
-                        # results table are two separately hand-filled
-                        # areas of the same workbook, and incidental
-                        # leading/trailing whitespace on one side ("CuO "
-                        # vs "CuO") must not break routing a substance's
-                        # own data to it.
-                        material_id = str(material_row[id_col]).strip()
-                        break
+            if material_id is None:
+                material_id = str(uuid.uuid4())
+            materials_by_id.setdefault(material_id, []).append(material_row)
 
-                if material_id is None:
-                    material_id = str(uuid.uuid4())
+        if materials_by_id:
+            effects_by_id = self._route_by_material(
+                pa, materials_by_id, record_materials
+            )
+            for material_id, material_rows in materials_by_id.items():
+                # no Materials row: the "unassigned" substance of blank records
+                material_row = material_rows[0] if material_rows else {}
 
                 # Extract material TYPE (chemical class name, e.g. "Polystyrene",
                 # is deliberately NOT used as the substance's name/publicname:
@@ -1531,7 +1649,14 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     # SAME i5uuid, or nexus_index.group_files_by_substance
                     # never merges its files into one substance. The readable
                     # catalogue id still travels as publicname/name.
-                    i5uuid=generate_uuid(uuid_prefix, material_id),
+                    # Except for the "unassigned" records, which are not one
+                    # material across assays.
+                    i5uuid=generate_uuid(
+                        uuid_prefix,
+                        material_id
+                        if material_rows
+                        else f"{pa.assay_uuid}/{material_id}",
+                    ),
                     name=material_id,
                     publicname=material_id,
                     substanceType=material_type,  # Default, could be parameterized
@@ -1546,22 +1671,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                 # Clone protocol application for this substance -- with only
                 # ITS OWN effects, not the whole file's. A row-level table
                 # commonly reports several materials at once (a dose series,
-                # its vehicle control, a shared calibration curve, ...); every
-                # EffectRecord carries which one it is about in `sampleID`
-                # (see _parse_effects_from_dataframe), so route on that
-                # instead of attaching the same effects list to every
-                # substance. `has_material_column` distinguishes "this record
-                # is not about any one material" (no Material column in the
-                # table at all -- keep it for every substance, e.g. Py-GC-MS
-                # polymer-standard quantities that legitimately apply across
-                # every run) from "this record belongs to a DIFFERENT
-                # material" (drop it).
-                own_effects = [
-                    effect
-                    for effect in pa.effects
-                    if not has_material_column
-                    or getattr(effect, "sampleID", None) in (None, material_id)
-                ]
+                # its vehicle control, a shared calibration curve, ...); see
+                # _route_by_material.
+                own_effects = effects_by_id[material_id]
                 pa_copy = mx.ProtocolApplication(
                     protocol=pa.protocol,
                     effects=own_effects,
@@ -1579,7 +1691,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     # the default "{provider}_{uuid}" -- a readable material
                     # id there beats an opaque uuid, and disambiguates entries
                     # from different substances in the same corpus folder.
-                    nx_name=material_id,
+                    # "/" and "\" are path separators there ("N/A"); not every
+                    # pyambit release replaces them itself
+                    nx_name=material_id.replace("/", "_").replace("\\", "_"),
                     owner=mx.SampleLink(
                         # Same value as substance.i5uuid above -- this is
                         # what nexus_writer.to_nexus actually writes as the
@@ -1605,7 +1719,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     # below, not this (already too late) case.
                     pass
                 elif own_effects and convert_to_arrays:
-                    pa_copy.effects, _ = pa_copy.convert_effectrecords2array()
+                    self._to_arrays(pa_copy)
                     if aux_signals:
                         pa_copy.effects = self._merge_auxiliary_signals(
                             pa_copy.effects, aux_signals
@@ -1630,6 +1744,142 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             )
         
         return mx.Substances(substance=substances)
+
+    def _identified_materials(self, named: set) -> pd.DataFrame:
+        """The Materials sheet, where an identifier such as "NA" counts only
+        if it is in `named` (selected, or in the data). Otherwise it is a
+        "not available" note, and several materials with that note must not
+        become one substance.
+        """
+        if self.literal_materials is None:
+            return self.materials
+        materials = self.materials.copy()
+        for column in ("ERM identifier", "ID"):
+            if column not in materials:
+                continue
+            literal = self.literal_materials[column]
+            restore = (
+                materials[column].isna()
+                & literal.notna()
+                & literal.astype(str).str.strip().isin(named)
+            )
+            if restore.any():
+                materials[column] = materials[column].astype(object)
+                materials.loc[restore, column] = literal[restore]
+        return materials
+
+    @staticmethod
+    def _warn_rows_without_material(sheet_name, df, material_col, data_rows):
+        """Warn how many of the rows that gave a record name no Material."""
+        blank = sum(
+            1
+            for idx in data_rows
+            if material_col is None
+            or pd.isna(df.at[idx, material_col])
+            or not str(df.at[idx, material_col]).strip()
+        )
+        if blank:
+            warnings.warn(
+                f"{sheet_name}: {blank} of {len(data_rows)} data row(s) have no "
+                "Material ID. Every data row needs a Material ID: the material "
+                "itself (dose 0 is its negative control), or the control name "
+                "for other controls.",
+                stacklevel=4,
+            )
+
+    @staticmethod
+    def _record_material(effect, catalogued: set):
+        """The Material a record is about, or None if its cell was blank."""
+        material = getattr(effect, "sampleID", None)
+        if material is None:
+            return None
+        material = str(material).strip()
+        # A numeric Material column with a blank cell is read as floats, so
+        # "1.0" stands for the catalogued "1".
+        if (
+            material not in catalogued
+            and material.endswith(".0")
+            and material[:-2] in catalogued
+        ):
+            material = material[:-2]
+        return material or None
+
+    def _route_by_material(
+        self,
+        pa: mx.ProtocolApplication,
+        materials_by_id: dict,
+        record_materials: list,
+    ) -> dict:
+        """{material id: its own effects}, by the rules in to_substances().
+
+        Adds an UNASSIGNED_MATERIAL entry to `materials_by_id` if blank records
+        have to be kept apart from several substances.
+        """
+        # A record may name its material by either identifier; an "ERM
+        # identifier" wins over another row's "ID".
+        route = {}
+        for column in ("ERM identifier", "ID"):
+            for material_id, rows in materials_by_id.items():
+                for row in rows:
+                    if pd.notna(row.get(column)):
+                        route.setdefault(str(row[column]).strip(), material_id)
+
+        listed = list(materials_by_id)
+        if len(listed) > 1 and any(isinstance(e, mx.EffectArray) for e in pa.effects):
+            warnings.warn(
+                "Effects already assembled into arrays cannot be split by "
+                "material: every substance gets all of them. Pass the flat "
+                "records, to_protocol_application(convert_to_arrays=False).",
+                stacklevel=3,
+            )
+
+        blank = [
+            effect
+            for effect, material in zip(pa.effects, record_materials)
+            if material is None and not isinstance(effect, mx.EffectArray)
+        ]
+        blank_to = listed
+        # When no row names a Material -- the column is empty or absent, as in
+        # Py-GC-MS, where standards are quantified in every run -- there is
+        # nothing to route by: the records are about every substance.
+        shared = all(m is None for m in record_materials)
+        if blank and shared:
+            if len(listed) > 1:
+                warnings.warn(
+                    "No row names a Material: every record goes to each of "
+                    f"{listed!r}.",
+                    stacklevel=3,
+                )
+        elif blank:
+            what = "{} value(s) of {} have a blank Material".format(
+                len(blank), sorted({str(effect.endpoint) for effect in blank})
+            )
+            if len(listed) == 1:
+                warnings.warn(
+                    f"{what} -- attributed to the only substance, {listed[0]!r}.",
+                    stacklevel=3,
+                )
+            else:
+                materials_by_id.setdefault(UNASSIGNED_MATERIAL, [])
+                blank_to = [UNASSIGNED_MATERIAL]
+                warnings.warn(
+                    f"{what} -- imported under a separate substance, "
+                    f"{UNASSIGNED_MATERIAL!r}, not under any of {listed!r}. "
+                    "Fill in the Material column.",
+                    stacklevel=3,
+                )
+
+        effects_by_id = {material_id: [] for material_id in materials_by_id}
+        for effect, material in zip(pa.effects, record_materials):
+            if isinstance(effect, mx.EffectArray):
+                targets = listed
+            elif material is None:
+                targets = blank_to
+            else:
+                targets = [route[material]]
+            for material_id in targets:
+                effects_by_id[material_id].append(effect)
+        return effects_by_id
 
     def _condition_units(self, conditions_df: pd.DataFrame) -> dict:
         """{condition name: declared unit or None} straight from the template.
@@ -1739,6 +1989,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         # to, not a value the record was measured across, so it must not
         # become a grid axis when convert_effectrecords2array() runs.
         material_col = self.pick_column(df, "Material")
+        data_rows = set()
 
         for endpoint_name in endpoint_names:
             if endpoint_name in promoted:
@@ -1833,7 +2084,6 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             cells = self._cells_with_sd(
                 df, endpoint_col_tuple, sd_col, endpoint_name, is_text_endpoint
             )
-            has_sd = any(sd is not None for _, _, sd in cells)
 
             cond_cols = {}
             for cond_name in endpoint_conditions:
@@ -1887,7 +2137,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                         loValue=float(numeric_value),
                         unit=unit,
                         errorValue=sd,
-                        errQualifier=SD_QUALIFIER if has_sd else None,
+                        errQualifier=None if sd is None else SD_QUALIFIER,
                     )
 
                 material = (
@@ -1895,6 +2145,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     if material_col is None or pd.isna(df.at[idx, material_col])
                     else str(df.at[idx, material_col]).strip()
                 )
+                data_rows.add(idx)
                 effects.append(
                     mx.EffectRecord(
                         endpoint=endpoint_name,
@@ -1905,4 +2156,10 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     )
                 )
 
+        self._warn_rows_without_material(
+            "Raw_data_TABLE" if endpoint_type == "RAW_DATA" else "Results_TABLE",
+            df,
+            material_col,
+            data_rows,
+        )
         return effects
