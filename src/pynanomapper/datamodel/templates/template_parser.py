@@ -8,7 +8,13 @@ import re
 from typing import IO, List
 from openpyxl.utils import get_column_letter
 import numpy as np
-from pynanomapper.datamodel.templates.template_config import TemplateDesignerConfig
+from pynanomapper.datamodel.templates.template_config import (
+    SD_QUALIFIER,
+    TemplateDesignerConfig,
+    parse_sd,
+    sd_column,
+    split_value_sd,
+)
 
 
 def generate_uuid(prefix: str, s: str) -> str:
@@ -145,8 +151,15 @@ class TemplateDesignerParser(TemplateDesignerConfig):
         self.results = pd.read_excel(
             xlsx_file, sheet_name="Results_TABLE", header=[0, 1, 2, 3]
         )
+        # Older templates call this sheet Measuring_conditions (3 header rows);
+        # blueprint.pchem_format_2excel now writes Experimental_setup, with a
+        # fourth header row for the units.
+        with pd.ExcelFile(xlsx_file) as book:
+            current = "Experimental_setup" in book.sheet_names
         measuring_conditions = pd.read_excel(
-            xlsx_file, sheet_name="Measuring_conditions", header=[0, 1, 2]
+            xlsx_file,
+            sheet_name="Experimental_setup" if current else "Measuring_conditions",
+            header=[0, 1, 2, 3] if current else [0, 1, 2],
         )
         position_col = self.pick_column(measuring_conditions, "Position_ID")
         self.measuring_conditions = (
@@ -1000,6 +1013,53 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             params[param_key] = value
         return params
 
+    @staticmethod
+    def _numeric_cells(column: pd.Series) -> pd.Series:
+        """`column` with every "value ± SD" cell reduced to its value."""
+        return column.map(lambda cell: split_value_sd(cell)[0])
+
+    def _cells_with_sd(self, df, value_col, sd_col, endpoint, is_text):
+        """(row index, value, SD or None) for every filled cell of a column.
+
+        The SD comes from the SD column or from a "value ± SD" value cell; the
+        SD column wins when the two differ. A text endpoint keeps its cells
+        verbatim.
+        """
+        cells = []
+        for idx in df.index:
+            value = df.at[idx, value_col]
+            if pd.isna(value):
+                continue
+            if is_text:
+                cells.append((idx, value, None))
+                continue
+            value, sd = split_value_sd(value)
+            if isinstance(value, str) and "±" in value:
+                warnings.warn(
+                    f"{endpoint}, data row {idx + 1}: cannot read {value!r} as "
+                    "'value ± SD' -- the cell is not imported",
+                    stacklevel=2,
+                )
+            if sd_col is not None and not pd.isna(df.at[idx, sd_col]):
+                column_sd = parse_sd(df.at[idx, sd_col])
+                if column_sd is None:
+                    warnings.warn(
+                        f"{endpoint}, data row {idx + 1}: SD "
+                        f"{df.at[idx, sd_col]!r} is not a number -- not imported",
+                        stacklevel=2,
+                    )
+                else:
+                    if sd is not None and sd != column_sd:
+                        warnings.warn(
+                            f"{endpoint}, data row {idx + 1}: SD {sd} in the value "
+                            f"cell differs from {column_sd} in the SD column -- "
+                            "using the SD column",
+                            stacklevel=2,
+                        )
+                    sd = column_sd
+            cells.append((idx, value, sd))
+        return cells
+
     def _parse_effects_from_pchem(
         self, text_conditions: List[str] = None
     ) -> List[mx.EffectRecord]:
@@ -1079,8 +1139,44 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             name
             for name, col in endpoint_cols
             if endpoint_meta[name].get("type") == "value_text"
-            and not self._column_looks_numeric(df[col])
+            and not self._column_looks_numeric(self._numeric_cells(df[col]))
         }
+
+        # An SD column is the one named "<name> SD" under the same top label
+        # and aggregate as its value column.
+        def header_text(level):
+            if pd.isna(level) or str(level).startswith("Unnamed"):
+                return ""
+            return str(level).strip()
+
+        sd_declared = set()
+        reserved = condition_names | set(endpoint_meta)
+        for _, meta in endpoints.iterrows():
+            if sd_column(meta.get("name"), meta.get("endpoint_uncertainty"), reserved):
+                sd_declared.add(meta["name"])
+
+        cells = {}
+        with_sd = set()
+        for name, col in endpoint_cols:
+            sd_col = None
+            if name in sd_declared:
+                sd_name = sd_column(name, SD_QUALIFIER)
+                sd_col = next(
+                    (
+                        c
+                        for c in df.columns
+                        if isinstance(c, tuple)
+                        and c[:2] == (col[0], sd_name)
+                        and header_text(c[2]) == header_text(col[2])
+                    ),
+                    None,
+                )
+            for idx, value, sd in self._cells_with_sd(
+                df, col, sd_col, name, name in text_endpoints
+            ):
+                cells[idx, col] = value, sd
+                if sd is not None:
+                    with_sd.add(name)
 
         for idx in df.index:
             material = (
@@ -1103,9 +1199,9 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                 )
 
             for name, col in endpoint_cols:
-                value = df.at[idx, col]
-                if pd.isna(value):
+                if (idx, col) not in cells:
                     continue
+                value, sd = cells[idx, col]
                 meta = endpoint_meta[name]
                 unit = meta.get("unit")
                 unit = None if pd.isna(unit) else unit
@@ -1130,7 +1226,12 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                     numeric_value = pd.to_numeric(value, errors="coerce")
                     if pd.isna(numeric_value):
                         continue
-                    result = mx.EffectResult(loValue=float(numeric_value), unit=unit)
+                    result = mx.EffectResult(
+                        loValue=float(numeric_value),
+                        unit=unit,
+                        errorValue=sd,
+                        errQualifier=SD_QUALIFIER if name in with_sd else None,
+                    )
 
                 effects.append(
                     mx.EffectRecord(
@@ -1720,8 +1821,19 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             is_text_endpoint = endpoint_meta.get(
                 "type", None
             ) == "value_text" and not self._column_looks_numeric(
-                df[endpoint_col_tuple]
+                self._numeric_cells(df[endpoint_col_tuple])
             )
+
+            sd_name = sd_column(
+                endpoint_name,
+                endpoint_meta.get("endpoint_uncertainty"),
+                set(endpoint_names) | set(condition_units),
+            )
+            sd_col = None if sd_name is None else self.pick_column(df, sd_name)
+            cells = self._cells_with_sd(
+                df, endpoint_col_tuple, sd_col, endpoint_name, is_text_endpoint
+            )
+            has_sd = any(sd is not None for _, _, sd in cells)
 
             cond_cols = {}
             for cond_name in endpoint_conditions:
@@ -1734,11 +1846,7 @@ class TemplateDesignerParser(TemplateDesignerConfig):
             for cond_name, cond_col in promoted_cols.items():
                 cond_cols.setdefault(cond_name, cond_col)
 
-            for idx in df.index:
-                value = df.at[idx, endpoint_col_tuple]
-                if pd.isna(value):
-                    continue
-
+            for idx, value, sd in cells:
                 conditions = {}
                 for cond_name, cond_col in cond_cols.items():
                     raw = df.at[idx, cond_col]
@@ -1775,7 +1883,12 @@ class TemplateDesignerParser(TemplateDesignerConfig):
                         # cell that is not a number is a "not measured"
                         # marker ("-", "n.d."), not a result to record.
                         continue
-                    result = mx.EffectResult(loValue=float(numeric_value), unit=unit)
+                    result = mx.EffectResult(
+                        loValue=float(numeric_value),
+                        unit=unit,
+                        errorValue=sd,
+                        errQualifier=SD_QUALIFIER if has_sd else None,
+                    )
 
                 material = (
                     None

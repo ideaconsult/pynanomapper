@@ -17,6 +17,7 @@ import uuid
 from typing import IO, Union
 from pathlib import Path
 import pyambit.datamodel as mx
+import pyambit.nexus_writer  # noqa: F401  (adds Substances.to_nexus)
 from pynanomapper.datamodel.templates.template_parser import TemplateDesignerParser
 import nexusformat.nexus as nx
 

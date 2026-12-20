@@ -10,6 +10,7 @@ from openpyxl.comments import Comment
 from copy import copy
 import pyambit.datamodel as mb
 import re as _re
+from pynanomapper.datamodel.templates.template_config import sd_column
 
 
 METADATA_PARAMETERS = "METADATA_PARAMETERS"
@@ -205,18 +206,30 @@ def customize_config(json_blueprint, nmpconfig):
         if df is None:
             continue
         sheet_index = sheet_index + 1
+        conditions_key = "raw_conditions" if df is df_raw else "results_conditions"
+        reserved = set(df[name]) | set(_table_conditions(df, conditions_key))
+        # SD columns inserted so far shift every later value column
+        sd_columns = 0
         for index, row in df.iterrows():
+            column = len(unique_conditions) + index + 1 + sd_columns
             effect = {
                         "ENDPOINT": row[name].upper().replace(" ","_"),
                         "ENDPOINT_TYPE" : result_type,
                         "VALUE" : {
                             "ITERATION": "ROW_SINGLE",
                             "SHEET_INDEX": sheet_index,
-                            "COLUMN_INDEX":  chr(65 + len(unique_conditions) + index +1)
+                            "COLUMN_INDEX":  xl_col_to_name(column)
                         },
                         "UNIT": row[unit].upper().replace(" ","_"),
                         "CONDITIONS" : {}
                     }
+            if sd_column(row[name], row.get(errqualifier), reserved):
+                effect["ERR_VALUE"] = {
+                    "ITERATION": "ROW_SINGLE",
+                    "SHEET_INDEX": sheet_index,
+                    "COLUMN_INDEX": xl_col_to_name(column + 1),
+                }
+                sd_columns += 1
             if errqualifier in row and not pd.isna(row[errqualifier]):
                 effect["ERR_QUALIFIER"] = row[errqualifier]
             if aggregate in row and not pd.isna(row[aggregate]):
@@ -292,6 +305,12 @@ def create_nested_headers_dataframe(dicts,
         cond_tags.append(cond_info.get("unit",""))
         df[tuple(cond_tags)] = None
 
+    reserved = key_conditions | {
+        param.get(keys[key]['name'])
+        for key in keys
+        for param in dicts.get(key, [])
+    }
+
     for key in keys:
         params = dicts.get(key, [])
         top_label = lookup.get(key, key)
@@ -302,6 +321,14 @@ def create_nested_headers_dataframe(dicts,
                     _tmp = param.get(keys[key][level], "")
                     tags.append(lookup.get(_tmp, _tmp) )
                 df[tuple(tags)] = None
+                sd_name = sd_column(param.get(keys[key]['name']),
+                                    param.get(keys[key].get('uncertainty')),
+                                    reserved)
+                if sd_name:
+                    # same type and unit as the value, under its own name
+                    sd_tags = list(tags)
+                    sd_tags[1 + levels.index('name')] = sd_name
+                    df[tuple(sd_tags)] = None
             except Exception as err:
                 print(f"Error processing param: {e}")
                 continue
@@ -383,11 +410,13 @@ def pchem_format_2excel(file_path_xlsx, json_blueprint):
                                              keys={"raw_data_report": {
                                                  'name': 'raw_endpoint',
                                                  'type': 'raw_aggregate',
-                                                 'unit': 'raw_unit'},
+                                                 'unit': 'raw_unit',
+                                                 'uncertainty': 'raw_endpoint_uncertainty'},
                                                  "question3": {
                                                      'name': 'result_name',
                                                      'type': 'result_aggregate',
-                                                     'unit': 'result_unit'}},
+                                                     'unit': 'result_unit',
+                                                     'uncertainty': 'result_endpoint_uncertainty'}},
                                              levels=['name', 'type', 'unit'],
                                              lookup={
                                                  "raw_data_report": "Raw data",
@@ -587,10 +616,18 @@ def get_unit_by_condition_name(json_blueprint, name):
     return None
 
 
+def _table_conditions(df, conditions_key):
+    """The factors of one data table: the union over its endpoint rows."""
+    if conditions_key not in df.columns:
+        return []
+    return sorted(set(condition for conditions in df[conditions_key].dropna() for condition in conditions))
+
+
 def results_table(df_result, df_conditions=None,
                   result_name='result_name',
                   result_unit='result_unit',
-                  results_conditions='results_conditions', sample_column="Material"):
+                  results_conditions='results_conditions', sample_column="Material",
+                  result_uncertainty='result_endpoint_uncertainty'):
     result_names = df_result[result_name]
     try:
         result_unit = df_result[result_unit]
@@ -599,8 +636,8 @@ def results_table(df_result, df_conditions=None,
 
     header1 = list([sample_column])
     header2 = list([""])
+    unique_conditions = _table_conditions(df_result, results_conditions)
     if results_conditions in df_result.columns:
-        unique_conditions = sorted(set(condition for conditions in df_result[results_conditions].dropna() for condition in conditions))
         header1 = header1 + list(unique_conditions)
         for c in list(unique_conditions):
             try:
@@ -609,9 +646,20 @@ def results_table(df_result, df_conditions=None,
             except Exception:
                 header2 = header2 + [""]
 
-    header1 = header1 + list(result_names)
+    reserved = set(result_names) | set(unique_conditions)
+    uncertainties = (df_result[result_uncertainty]
+                     if result_uncertainty in df_result.columns
+                     else [None] * len(result_names))
+    units = result_unit if result_unit is not None else [None] * len(result_names)
+    for name, unit, uncertainty in zip(result_names, units, uncertainties):
+        header1.append(name)
+        header2.append(unit)
+        sd_name = sd_column(name, uncertainty, reserved)
+        if sd_name:
+            header1.append(sd_name)
+            header2.append(unit)
+
     if result_unit is not None:
-        header2 = header2 + list(result_unit)
         return pd.DataFrame([header2], columns=header1)
     else:
         return pd.DataFrame(columns=header1)
@@ -697,7 +745,8 @@ def iom_format_2excel(
             new_df = results_table(df_raw, df_conditions,
                                     result_name='raw_endpoint',
                                     result_unit= 'raw_unit',
-                                    results_conditions='raw_conditions')
+                                    results_conditions='raw_conditions',
+                                    result_uncertainty='raw_endpoint_uncertainty')
             new_df.to_excel(writer, sheet_name=_sheet, index=False, freeze_panes=(2, 0))
             worksheet = writer.sheets[_sheet]
             #print(new_df.columns)
@@ -727,7 +776,8 @@ def iom_format_2excel(
             new_df = results_table(df_calibration, result_name='calibration_entry', 
                                    result_unit="calibration_unit",
                                    results_conditions='calibration_conditions',
-                                   sample_column="Sample")
+                                   sample_column="Sample",
+                                   result_uncertainty='calibration_entry_uncertainty')
             new_df.to_excel(writer, sheet_name=_sheet, index=False, 
                             freeze_panes=(2, 0))
             worksheet = writer.sheets[_sheet]
@@ -1116,15 +1166,10 @@ def write_customization_to_excel(file_path_xlsx, blueprint_json, custom_json):
                 elif q_key in cond_map:
                     original_name = cond_map[q_key]
                 elif q_key.endswith("__err"):
-                    # Uncertainty column: ep__<slug>__err → endpoint_name ± ...
-                    # The header contains the endpoint name; match by prefix
+                    # Uncertainty column: ep__<slug>__err → "<endpoint_name> SD"
                     base_slug = q_key[:-5]   # strip __err
                     base_name = ep_map.get(base_slug, "")
-                    # Find the uncertainty column (header contains base_name and err/SD)
-                    for col_name, col_idx in col_map.items():
-                        if base_name in col_name and col_name != base_name:
-                            original_name = col_name
-                            break
+                    original_name = sd_column(base_name, "SD")
 
                 if original_name and original_name in col_map:
                     col_idx = col_map[original_name]

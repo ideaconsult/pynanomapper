@@ -96,6 +96,13 @@ poetry run pytest tests/test_blueprint.py
 - Prefer targeted imports in tests and examples. Avoid broad package import checks that pull optional service modules
   unless optional dependencies are added first.
 
+## Standard Deviations In Templates
+
+- A blueprint row with `result_endpoint_uncertainty`, `raw_endpoint_uncertainty` or `calibration_entry_uncertainty`
+  set to `SD` gets an `<endpoint> SD` column after its value column (both layouts).
+- `TemplateDesignerParser` reads that column, or `value ± SD` (also `+/-`) written in the value cell, into
+  `errorValue` with `errQualifier="SD"`. The SD column wins if the two differ. Calibration tables are not parsed.
+
 ## Development Guidance
 
 - Make the smallest correct change. Avoid broad cleanup or formatting churn unless requested.

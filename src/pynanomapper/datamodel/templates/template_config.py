@@ -7,6 +7,44 @@ import json
 from pathlib import Path
 
 
+# A result, raw data or calibration entry declaring this uncertainty gets its own
+# "<endpoint> SD" column in the data tables; the parser reads it from there.
+SD_QUALIFIER = "SD"
+
+_NUMBER = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_VALUE_WITH_SD = re.compile(rf"([-+]?{_NUMBER})\s*(?:±|\+/-)\s*({_NUMBER})")
+
+
+def sd_column(name, uncertainty, reserved=()):
+    """The header of the SD column that belongs to the endpoint `name`, or None
+    if it has none: the blueprint does not declare SD for it, or `reserved` (the
+    endpoint and factor names of the same table) already uses that header.
+    """
+    if not isinstance(uncertainty, str) or uncertainty.strip().upper() != SD_QUALIFIER:
+        return None
+    header = f"{name} {SD_QUALIFIER}"
+    return None if header in reserved else header
+
+
+def split_value_sd(cell):
+    """("85.3 ± 4.1") -> (85.3, 4.1). Anything else is returned as it is, with
+    None for the SD.
+    """
+    if isinstance(cell, str):
+        match = _VALUE_WITH_SD.fullmatch(cell.strip())
+        if match:
+            return float(match.group(1)), float(match.group(2))
+    return cell, None
+
+
+def parse_sd(cell):
+    """The number in a cell of an SD column ("4.1", "± 4.1"), or None."""
+    if isinstance(cell, str):
+        cell = re.sub(r"^\s*(?:±|\+/-)", "", cell).strip()
+    number = pd.to_numeric(cell, errors="coerce")
+    return None if pd.isna(number) else float(number)
+
+
 class TemplateDesignerConfig:
     """Parser to convert TemplateDesigner Excel files into AMBIT data model objects."""
 
